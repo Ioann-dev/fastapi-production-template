@@ -18,5 +18,43 @@ services:
       timeout: 3s
       retries: 10
 
+  # --- application (opt-in): docker compose --profile app up --build -d ---------
+  migrate:
+    profiles: ["app"]
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment: &app-env
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-development}
+      APP_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-app_user}:${POSTGRES_PASSWORD:-change_me}@db:5432/${POSTGRES_DB:-app_db}
+      # Empty when unset: the app then refuses to start (secret too short), and
+      # commands that do not use this profile keep working without it.
+      APP_JWT_SECRET: ${APP_JWT_SECRET:-}
+      APP_LOG_FORMAT: json
+    depends_on:
+      db:
+        condition: service_healthy
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  api:
+    profiles: ["app"]
+    build: .
+    restart: unless-stopped
+    environment: *app-env
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 volumes:
   pgdata:

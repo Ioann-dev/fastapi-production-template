@@ -21,6 +21,8 @@ def create_engine(settings: Settings) -> AsyncEngine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
         pool_timeout=settings.db_pool_timeout,
+        pool_recycle=1800,  # avoid connections killed by idle timeouts
+        hide_parameters=True,  # keep bound values (emails, hashes) out of errors
         pool_pre_ping=True,  # transparently replace stale connections
         connect_args={"timeout": settings.db_connect_timeout},
     )
@@ -33,14 +35,11 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     """Yield one session per request.
 
-    The transaction commits when the request handler returns normally and rolls
-    back if it raises, so route code never calls commit() itself.
+    The session never commits on its own: services commit explicitly through
+    their unit of work, so a successful response always follows a successful
+    commit. Leaving the block closes the session, which rolls back anything
+    still open (for example after an unhandled exception).
     """
     factory: async_sessionmaker[AsyncSession] = request.app.state.session_factory
     async with factory() as session:
-        try:
-            yield session
-            await session.commit()
-        except BaseException:
-            await session.rollback()
-            raise
+        yield session

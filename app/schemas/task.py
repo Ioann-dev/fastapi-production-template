@@ -64,6 +64,7 @@ class TaskRead(BaseModel):
                     "id": "7b1f4c3e-5a2d-4e8b-9c61-2f0d8a3b9e14",
                     "title": "Write the release notes",
                     "status": "pending",
+                    "owner_id": "3c9d1a52-8e47-4f0b-a6d2-91b5c7e0f348",
                     "created_at": "2026-01-15T09:30:00Z",
                     "updated_at": "2026-01-15T09:30:00Z",
                 }
@@ -74,6 +75,7 @@ class TaskRead(BaseModel):
     id: uuid.UUID
     title: str
     status: TaskStatus
+    owner_id: uuid.UUID | None
     created_at: datetime
     updated_at: datetime
 

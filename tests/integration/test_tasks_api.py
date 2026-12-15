@@ -1,6 +1,6 @@
 import uuid
 
-import httpx
+import httpx2 as httpx
 import pytest
 from sqlalchemy.exc import OperationalError
 
@@ -198,8 +198,8 @@ async def test_constraint_violation_returns_409_and_persists_nothing(
 ) -> None:
     original = TaskRepository.create
 
-    async def bypass_validation(self, title, status=None):  # type: ignore[no-untyped-def]
-        return await original(self, "   ")  # violates ck_tasks_title_not_blank
+    async def bypass_validation(self, title, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return await original(self, "   ", *args, **kwargs)  # blank-title CHECK
 
     with monkeypatch.context() as m:
         m.setattr(TaskRepository, "create", bypass_validation)
@@ -215,20 +215,20 @@ async def test_database_down_returns_503_without_leaking(
 ) -> None:
     from sqlalchemy.engine import make_url
 
-    from app.core.config import Settings
+    from app.core.security import create_access_token
     from app.main import create_app
+    from tests.factories import make_settings
 
     dead = make_url(test_database_url).set(port=1, password="placeholder-secret")
-    app = create_app(
-        Settings(
-            database_url=dead.render_as_string(hide_password=False),
-            db_connect_timeout=1,
-        )
+    settings = make_settings(
+        database_url=dead.render_as_string(hide_password=False), db_connect_timeout=1
     )
+    token, _ = create_access_token(str(uuid.uuid4()), str(uuid.uuid4()), settings)
+    app = create_app(settings)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        response = await client.get(BASE)
+        response = await client.get(BASE, headers={"Authorization": f"Bearer {token}"})
     await app.state.engine.dispose()
 
     assert response.status_code == 503
@@ -240,5 +240,5 @@ async def test_openapi_documents_endpoints_and_errors(api: httpx.AsyncClient) ->
 
     assert set(spec["paths"]) >= {f"{BASE}", f"{BASE}/{{task_id}}"}
     get_op = spec["paths"][f"{BASE}/{{task_id}}"]["get"]
-    assert {"404", "422", "503"} <= set(get_op["responses"])
+    assert {"401", "404", "422", "503"} <= set(get_op["responses"])
     assert "examples" in spec["components"]["schemas"]["TaskRead"]

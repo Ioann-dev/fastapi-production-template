@@ -15,34 +15,38 @@ def test_engine_uses_pool_settings() -> None:
     assert engine.dialect.driver == "asyncpg"
 
 
-def _request(session: AsyncMock) -> MagicMock:
+def _request(session: AsyncMock) -> tuple[MagicMock, MagicMock]:
     factory = MagicMock()
-    factory.return_value.__aenter__ = AsyncMock(return_value=session)
-    factory.return_value.__aexit__ = AsyncMock(return_value=False)
+    context = factory.return_value
+    context.__aenter__ = AsyncMock(return_value=session)
+    context.__aexit__ = AsyncMock(return_value=False)
     request = MagicMock()
     request.app.state.session_factory = factory
-    return request
+    return request, context
 
 
-async def test_session_commits_on_success() -> None:
+async def test_session_is_never_committed_by_the_dependency() -> None:
+    """Commits belong to the service layer; the dependency only scopes lifetime."""
     session = AsyncMock()
-    gen = get_session(_request(session))
+    request, context = _request(session)
+    gen = get_session(request)
 
     assert await anext(gen) is session
     with pytest.raises(StopAsyncIteration):
         await anext(gen)
 
-    session.commit.assert_awaited_once()
-    session.rollback.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    context.__aexit__.assert_awaited_once()  # session closed (rolls back if open)
 
 
-async def test_session_rolls_back_on_error() -> None:
+async def test_session_is_closed_when_the_handler_fails() -> None:
     session = AsyncMock()
-    gen = get_session(_request(session))
+    request, context = _request(session)
+    gen = get_session(request)
     await anext(gen)
 
     with pytest.raises(ValueError, match="boom"):
         await gen.athrow(ValueError("boom"))
 
-    session.rollback.assert_awaited_once()
     session.commit.assert_not_awaited()
+    context.__aexit__.assert_awaited_once()

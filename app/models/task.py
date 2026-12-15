@@ -2,11 +2,12 @@ import uuid
 from datetime import datetime
 from enum import StrEnum
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, Index, String, func, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
+from app.db.types import string_enum
 
 
 class TaskStatus(StrEnum):
@@ -21,6 +22,7 @@ class Task(Base):
         CheckConstraint("length(btrim(title)) > 0", name="title_not_blank"),
         Index("ix_tasks_status", "status"),
         Index("ix_tasks_created_at", "created_at"),
+        Index("ix_tasks_owner_id", "owner_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -31,16 +33,13 @@ class Task(Base):
     )
     title: Mapped[str] = mapped_column(String(200))
     status: Mapped[TaskStatus] = mapped_column(
-        Enum(
-            TaskStatus,
-            name="task_status",
-            native_enum=False,  # VARCHAR + CHECK: simpler to migrate than a PG enum
-            create_constraint=True,
-            length=20,
-            values_callable=lambda e: [m.value for m in e],
-        ),
+        string_enum(TaskStatus, "task_status"),
         default=TaskStatus.PENDING,
         server_default=TaskStatus.PENDING.value,
+    )
+    # NULL only for rows created before ownership existed (see migration 0003).
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

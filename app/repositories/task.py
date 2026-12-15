@@ -17,8 +17,13 @@ class TaskRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def create(self, title: str, status: TaskStatus = TaskStatus.PENDING) -> Task:
-        task = Task(title=title, status=status)
+    async def create(
+        self,
+        title: str,
+        status: TaskStatus = TaskStatus.PENDING,
+        owner_id: uuid.UUID | None = None,
+    ) -> Task:
+        task = Task(title=title, status=status, owner_id=owner_id)
         self._session.add(task)
         await self._session.flush()
         await self._session.refresh(task)  # load server-generated timestamps
@@ -31,6 +36,7 @@ class TaskRepository:
         self,
         *,
         status: TaskStatus | None = None,
+        owner_id: uuid.UUID | None = None,
         sort: TaskSortField = TaskSortField.CREATED_AT,
         order: SortOrder = SortOrder.DESC,
         limit: int = 50,
@@ -42,12 +48,21 @@ class TaskRepository:
         stmt = select(Task).order_by(primary, Task.id).limit(limit).offset(offset)
         if status is not None:
             stmt = stmt.where(Task.status == status)
+        if owner_id is not None:
+            stmt = stmt.where(Task.owner_id == owner_id)
         return list((await self._session.scalars(stmt)).all())
 
-    async def count(self, *, status: TaskStatus | None = None) -> int:
+    async def count(
+        self,
+        *,
+        status: TaskStatus | None = None,
+        owner_id: uuid.UUID | None = None,
+    ) -> int:
         stmt = select(func.count()).select_from(Task)
         if status is not None:
             stmt = stmt.where(Task.status == status)
+        if owner_id is not None:
+            stmt = stmt.where(Task.owner_id == owner_id)
         return (await self._session.scalar(stmt)) or 0
 
     async def update(

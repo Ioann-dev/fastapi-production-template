@@ -1,7 +1,8 @@
+import asyncio
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,11 +47,18 @@ def health(settings: Annotated[Settings, Depends(get_settings)]) -> HealthRespon
 )
 async def readiness(
     session: Annotated[AsyncSession, Depends(get_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    response: Response,
 ) -> ReadinessResponse:
+    response.headers["Cache-Control"] = "no-store"
     try:
-        await session.execute(text("SELECT 1"))
+        # Bounded, so a hung database cannot hang the orchestrator's probe.
+        async with asyncio.timeout(settings.readiness_timeout_seconds):
+            await session.execute(text("SELECT 1"))
     except Exception as exc:
         # Log the cause server-side; never return connection details to clients.
         logger.warning("Readiness check failed: %s", type(exc).__name__)
-        raise ServiceUnavailableError("Database is unavailable.") from exc
+        error = ServiceUnavailableError("Database is unavailable.")
+        error.headers = {"Cache-Control": "no-store"}
+        raise error from exc
     return ReadinessResponse(status="ok", database="ok")

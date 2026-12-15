@@ -16,13 +16,13 @@ def test_health_returns_ok(client: TestClient) -> None:
 def test_health_reflects_settings_override() -> None:
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: Settings(
-        name="demo", environment="production"
+        name="demo", environment="staging"
     )
 
     body = TestClient(app).get("/health").json()
 
     assert body["service"] == "demo"
-    assert body["environment"] == "production"
+    assert body["environment"] == "staging"
 
 
 def test_settings_read_from_env(monkeypatch) -> None:

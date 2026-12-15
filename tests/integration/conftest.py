@@ -8,19 +8,23 @@ that is rolled back, so tests stay isolated and fast.
 
 import asyncio
 import os
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any
 
-import httpx
+import httpx2 as httpx
 import pytest
 from alembic.config import Config
+from fastapi import FastAPI
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from alembic import command
+from app.cli import create_admin
 from app.core.config import Settings
 from app.main import create_app
+from tests.factories import PASSWORD, make_settings
 
 
 def _urls() -> tuple[str, str, str]:
@@ -87,14 +91,80 @@ async def session(test_database_url: str) -> AsyncIterator[AsyncSession]:
 
 
 @pytest.fixture
-async def api(test_database_url: str) -> AsyncIterator[httpx.AsyncClient]:
-    """HTTP client bound to the full app, backed by the disposable test database."""
-    app = create_app(Settings(database_url=test_database_url))
-    async with app.state.engine.begin() as conn:
-        await conn.execute(text("TRUNCATE tasks"))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        client.app = app  # type: ignore[attr-defined]
-        yield client
-    await app.state.engine.dispose()
+async def app(test_database_url: str) -> AsyncIterator[FastAPI]:
+    """Full application bound to the disposable test database, emptied per test."""
+    application = create_app(make_settings(database_url=test_database_url))
+    async with application.state.engine.begin() as conn:
+        await conn.execute(text("TRUNCATE users, refresh_tokens, tasks"))
+    yield application
+    # Leave the shared test database empty for tests that use the rollback fixture.
+    async with application.state.engine.begin() as conn:
+        await conn.execute(text("TRUNCATE users, refresh_tokens, tasks"))
+    await application.state.engine.dispose()
+
+
+@pytest.fixture
+async def new_client(app: FastAPI) -> AsyncIterator[Callable[[], httpx.AsyncClient]]:
+    clients: list[httpx.AsyncClient] = []
+
+    def _new() -> httpx.AsyncClient:
+        client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        )
+        clients.append(client)
+        return client
+
+    yield _new
+    for client in clients:
+        await client.aclose()
+
+
+async def login(client: httpx.AsyncClient, email: str) -> dict[str, Any]:
+    response = await client.post(
+        "/api/v1/auth/login", json={"email": email, "password": PASSWORD}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def authed_client(
+    new_client: Callable[[], httpx.AsyncClient], email: str
+) -> httpx.AsyncClient:
+    """Register `email` through the public API and return a logged-in client."""
+    client = new_client()
+    response = await client.post(
+        "/api/v1/auth/register", json={"email": email, "password": PASSWORD}
+    )
+    assert response.status_code == 201, response.text
+    tokens = await login(client, email)
+    client.headers["Authorization"] = f"Bearer {tokens['access_token']}"
+    return client
+
+
+@pytest.fixture
+async def api(new_client: Callable[[], httpx.AsyncClient]) -> httpx.AsyncClient:
+    """Client authenticated as the regular user alice@example.com."""
+    return await authed_client(new_client, "alice@example.com")
+
+
+@pytest.fixture
+async def bob(new_client: Callable[[], httpx.AsyncClient]) -> httpx.AsyncClient:
+    """Client authenticated as a second regular user."""
+    return await authed_client(new_client, "bob@example.com")
+
+
+@pytest.fixture
+async def anon(new_client: Callable[[], httpx.AsyncClient]) -> httpx.AsyncClient:
+    return new_client()
+
+
+@pytest.fixture
+async def admin(
+    app: FastAPI, new_client: Callable[[], httpx.AsyncClient]
+) -> httpx.AsyncClient:
+    """Client authenticated as an administrator created through the operator CLI."""
+    await create_admin(app.state.settings, "root@example.com", PASSWORD)
+    client = new_client()
+    tokens = await login(client, "root@example.com")
+    client.headers["Authorization"] = f"Bearer {tokens['access_token']}"
+    return client
