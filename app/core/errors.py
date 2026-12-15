@@ -39,6 +39,11 @@ class ConflictError(AppError):
     code = "conflict"
 
 
+class DatabaseError(AppError):
+    status_code = 500
+    code = "database_error"
+
+
 class ServiceUnavailableError(AppError):
     status_code = 503
     code = "service_unavailable"
@@ -62,8 +67,14 @@ async def _http_error_handler(_: Request, exc: StarletteHTTPException) -> JSONRe
 async def _validation_error_handler(
     _: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    # Keep only safe fields: "input" may echo user data and "ctx" can hold
+    # non-serializable exception objects.
+    details = [
+        {"loc": list(e["loc"]), "msg": e["msg"], "type": e["type"]}
+        for e in exc.errors()
+    ]
     return error_response(
-        422, "validation_error", "Request validation failed.", exc.errors()
+        422, "validation_error", "Request validation failed.", details
     )
 
 

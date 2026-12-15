@@ -1,9 +1,10 @@
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Task, TaskStatus
+from app.schemas.task import SortOrder, TaskSortField
 
 
 class TaskRepository:
@@ -30,14 +31,35 @@ class TaskRepository:
         self,
         *,
         status: TaskStatus | None = None,
+        sort: TaskSortField = TaskSortField.CREATED_AT,
+        order: SortOrder = SortOrder.DESC,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Task]:
-        stmt = select(Task).order_by(Task.created_at.desc(), Task.id).limit(limit)
-        stmt = stmt.offset(offset)
+        column = getattr(Task, sort.value)  # safe: sort is an allowlisted enum
+        primary = column.asc() if order is SortOrder.ASC else column.desc()
+        # The unique id as final tie-breaker keeps pagination stable.
+        stmt = select(Task).order_by(primary, Task.id).limit(limit).offset(offset)
         if status is not None:
             stmt = stmt.where(Task.status == status)
         return list((await self._session.scalars(stmt)).all())
+
+    async def count(self, *, status: TaskStatus | None = None) -> int:
+        stmt = select(func.count()).select_from(Task)
+        if status is not None:
+            stmt = stmt.where(Task.status == status)
+        return (await self._session.scalar(stmt)) or 0
+
+    async def update(
+        self, task: Task, *, title: str | None = None, status: TaskStatus | None = None
+    ) -> Task:
+        if title is not None:
+            task.title = title
+        if status is not None:
+            task.status = status
+        await self._session.flush()
+        await self._session.refresh(task)  # pick up the new updated_at
+        return task
 
     async def update_status(self, task: Task, status: TaskStatus) -> Task:
         task.status = status

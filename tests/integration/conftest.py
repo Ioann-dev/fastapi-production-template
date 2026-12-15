@@ -10,6 +10,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Iterator
 
+import httpx
 import pytest
 from alembic.config import Config
 from sqlalchemy import text
@@ -19,6 +20,7 @@ from sqlalchemy.pool import NullPool
 
 from alembic import command
 from app.core.config import Settings
+from app.main import create_app
 
 
 def _urls() -> tuple[str, str, str]:
@@ -82,3 +84,17 @@ async def session(test_database_url: str) -> AsyncIterator[AsyncSession]:
             yield s
         await outer.rollback()
     await engine.dispose()
+
+
+@pytest.fixture
+async def api(test_database_url: str) -> AsyncIterator[httpx.AsyncClient]:
+    """HTTP client bound to the full app, backed by the disposable test database."""
+    app = create_app(Settings(database_url=test_database_url))
+    async with app.state.engine.begin() as conn:
+        await conn.execute(text("TRUNCATE tasks"))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        client.app = app  # type: ignore[attr-defined]
+        yield client
+    await app.state.engine.dispose()
