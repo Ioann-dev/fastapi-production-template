@@ -39,6 +39,11 @@ class ConflictError(AppError):
     code = "conflict"
 
 
+class ServiceUnavailableError(AppError):
+    status_code = 503
+    code = "service_unavailable"
+
+
 def error_response(
     status_code: int, code: str, message: str, details: Any = None
 ) -> JSONResponse:

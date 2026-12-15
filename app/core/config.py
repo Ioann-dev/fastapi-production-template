@@ -1,6 +1,7 @@
 from enum import StrEnum
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +27,14 @@ class Settings(BaseSettings):
     environment: Environment = Environment.DEVELOPMENT
     debug: bool = False
     log_level: str = "INFO"
+
+    # Placeholder credentials; override via APP_DATABASE_URL.
+    database_url: str = "postgresql+asyncpg://app_user:change_me@localhost:5433/app_db"
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=10, ge=0)
+    db_pool_timeout: float = Field(default=10, gt=0)
+    db_connect_timeout: float = Field(default=5, gt=0)
+    db_echo: bool = False
 
 
 @lru_cache
