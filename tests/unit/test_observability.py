@@ -11,7 +11,7 @@ from app.core.config import Environment, Settings
 from app.core.logging import JsonFormatter
 from app.db.session import get_session
 from app.main import create_app
-from tests.factories import make_settings
+from tests.factories import TEST_JWT_SECRET, make_settings
 
 
 @pytest.fixture
@@ -142,7 +142,7 @@ def test_readiness_times_out_instead_of_hanging() -> None:
 
 PROD = {
     "environment": Environment.PRODUCTION,
-    "jwt_secret": "k9Qx2mVb7LpR4sTz8WnYc3HdFgJe6UaB",
+    "jwt_secret": TEST_JWT_SECRET,
     "database_url": "postgresql+asyncpg://svc:Zr7pQ2xK9@db.internal:5432/app",
 }
 

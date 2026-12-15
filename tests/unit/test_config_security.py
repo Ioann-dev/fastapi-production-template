@@ -8,7 +8,7 @@ from tests.factories import TEST_JWT_SECRET, make_settings
 
 STRONG = {
     "environment": Environment.PRODUCTION,
-    "jwt_secret": "k9Qx2mVb7LpR4sTz8WnYc3HdFgJe6UaB",
+    "jwt_secret": TEST_JWT_SECRET,
     "database_url": "postgresql+asyncpg://svc:Zr7pQ2xK9@db.internal:5432/app",
     "argon2_time_cost": 3,
     "argon2_memory_cost_kib": 65536,

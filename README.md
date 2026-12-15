@@ -373,7 +373,7 @@ Integration tests never use the development database. A dedicated `<name>_test` 
 | `quality` | `uv lock --check`, `uv sync --locked`, `ruff check`, `ruff format --check` |
 | `test` | PostgreSQL 16 service; migrations, `alembic check`, downgrade/upgrade round trip; full test suite with `REQUIRE_DATABASE=1`; fails if any test was skipped |
 | `security` | `pip-audit` on the exported lockfile; Bandit static analysis |
-| `secrets` | Gitleaks over the full history |
+| `secrets` | Pinned, checksum-verified Gitleaks CLI scanning the full Git history of a complete clone (works for initial pushes, later pushes and pull requests); reviewed false positives are listed by exact fingerprint in `.gitleaksignore` |
 | `docker` | Builds the image (not pushed), asserts a non-root user, then starts PostgreSQL, migrates, starts the API in production mode, probes `/health/ready`, checks that API docs are hidden and that shutdown is graceful |
 
 Installs use `--locked`, so a stale `uv.lock` fails the build. Dependabot proposes weekly updates for Python packages, GitHub Actions and the base image. The pipeline deploys nothing and publishes nothing. The workflow has been validated locally (every step's commands were executed) but its status on GitHub is only known once it has run there.

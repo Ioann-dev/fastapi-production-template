@@ -17,7 +17,7 @@ ARGON = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$aGFzaGVkdmFsdWU"
         (f"hash was {ARGON}", ARGON),
         ("connect postgresql+asyncpg://svc:s3cr3tpw@db:5432/app", "s3cr3tpw"),
         ("password=hunter2hunter2 failed", "hunter2hunter2"),
-        ('{"refresh_token": "AbCdEf123456", "x": 1}', "AbCdEf123456"),
+        ('{"refresh_token": "dummy-refresh-value", "x": 1}', "dummy-refresh-value"),
         ("jwt_secret='top-secret-value'", "top-secret-value"),
     ],
 )

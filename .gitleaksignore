@@ -1,0 +1,14 @@
+# Gitleaks fingerprint ignores. Each line suppresses ONE finding in ONE commit;
+# there are no rule-level, path-level or regex allowlists.
+#
+# The three entries below are invented test fixtures committed in ccc3311
+# (a fake production JWT secret used by the settings-validation tests, and a
+# fake refresh-token string used by the log-redaction test). They are not
+# credentials for any system. Commit history is not rewritten, so the findings
+# in that commit are acknowledged here; the current files no longer contain
+# these literals.
+#
+# Format: <commit>:<file>:<rule>:<line>
+ccc3311e64d227866fc75cf9b761c083fec8b318:tests/unit/test_config_security.py:generic-api-key:11
+ccc3311e64d227866fc75cf9b761c083fec8b318:tests/unit/test_observability.py:generic-api-key:145
+ccc3311e64d227866fc75cf9b761c083fec8b318:tests/unit/test_logging.py:generic-api-key:20

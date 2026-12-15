@@ -28,6 +28,10 @@ First release candidate, `0.1.0`.
 - Dev dependency `httpx` replaced by `httpx2` (the client Starlette's `TestClient` now prefers), which removes the deprecation warning.
 - Dependency lower bounds raised to the versions the test suite is locked and verified against.
 
+### Fixed
+
+- CI secret scanning no longer fails on an initial push: the `gitleaks-action` built a `<first pushed commit>^..<head>` range, which does not exist for a root commit. The job now runs the official Gitleaks CLI (pinned version, verified checksum) over the full history of a complete clone.
+
 ### Security
 
 - Production start-up fails on placeholder or short secrets, wildcard CORS, debug mode, disabled rate limiting and weak Argon2 parameters.
