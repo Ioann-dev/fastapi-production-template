@@ -550,12 +550,12 @@ requires-dist = [
     { name = "alembic", specifier = ">=1.20.1" },
     { name = "argon2-cffi", specifier = ">=25.1.0" },
     { name = "asyncpg", specifier = ">=0.32.0" },
-    { name = "fastapi", specifier = ">=0.115" },
+    { name = "fastapi", specifier = ">=0.168.1" },
     { name = "pydantic", extras = ["email"], specifier = ">=2.14.4" },
-    { name = "pydantic-settings", specifier = ">=2.6" },
+    { name = "pydantic-settings", specifier = ">=2.16.4" },
     { name = "pyjwt", specifier = ">=2.15.1" },
-    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
-    { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
+    { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.10" },
+    { name = "uvicorn", extras = ["standard"], specifier = ">=0.57.0" },
 ]
 
 [package.metadata.requires-dev]
@@ -563,9 +563,9 @@ dev = [
     { name = "bandit", specifier = ">=1.9.4" },
     { name = "httpx2", specifier = ">=2.18.1" },
     { name = "pip-audit", specifier = ">=2.10.1" },
-    { name = "pytest", specifier = ">=8.3" },
+    { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-asyncio", specifier = ">=1.5.0" },
-    { name = "ruff", specifier = ">=0.8" },
+    { name = "ruff", specifier = ">=0.15" },
 ]
 
 [[package]]

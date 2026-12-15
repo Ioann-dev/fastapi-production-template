@@ -70,7 +70,12 @@ def test_database_url() -> Iterator[str]:
     try:
         asyncio.run(_admin(admin_url, drop, f'CREATE DATABASE "{name}"'))
     except Exception as exc:
-        pytest.skip(f"PostgreSQL is not reachable ({type(exc).__name__})")
+        reason = f"PostgreSQL is not reachable ({type(exc).__name__})"
+        if os.environ.get("REQUIRE_DATABASE") == "1":
+            # CI sets this so a missing database fails the run instead of
+            # silently skipping the integration tests.
+            pytest.fail(reason, pytrace=False)
+        pytest.skip(reason)
     command.upgrade(alembic_config(test_url), "head")
     yield test_url
     asyncio.run(_admin(admin_url, drop))

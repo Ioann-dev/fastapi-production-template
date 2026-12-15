@@ -55,6 +55,8 @@ jobs:
           --health-retries 10
     env:
       APP_DATABASE_URL: postgresql+asyncpg://ci_user:ci_password@localhost:5432/ci_db
+      # Fail (instead of skip) the integration tests if PostgreSQL is unreachable.
+      REQUIRE_DATABASE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -73,7 +75,16 @@ jobs:
       # Integration tests create and drop their own "<db>_test" database, so
       # they never touch the database migrated above.
       - name: Run the full test suite
-        run: uv run pytest -ra --strict-markers
+        run: uv run pytest -ra --strict-markers --junitxml=pytest-report.xml
+      - name: Fail if any test was skipped
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          suite = ET.parse("pytest-report.xml").getroot().find("testsuite")
+          tests, skipped = int(suite.get("tests")), int(suite.get("skipped"))
+          print(f"tests={tests} skipped={skipped}")
+          raise SystemExit(1 if skipped or tests == 0 else 0)
+          PY
 
   security:
     name: Dependency and code scanning
@@ -97,6 +108,9 @@ jobs:
     name: Secret scanning
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # lets the action list the commits of a pull request
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,25 +120,46 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   docker:
-    name: Container build and smoke test
+    name: Container build and readiness against PostgreSQL
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      IMAGE: fastapi-production-template:ci
     steps:
       - uses: actions/checkout@v4
       - name: Build image (not pushed)
-        run: docker build -t fastapi-production-template:ci .
+        run: docker build -t "$IMAGE" .
       - name: Verify the container runs as a non-root user
         run: |
-          uid=$(docker run --rm --entrypoint id fastapi-production-template:ci -u)
+          uid=$(docker run --rm --entrypoint id "$IMAGE" -u)
           test "$uid" != "0"
-      - name: Smoke test /health (no database required)
+      - name: Start PostgreSQL, migrate, start the API
         run: |
-          docker run -d --name api -p 8000:8000 \
-            -e APP_JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')" \
-            fastapi-production-template:ci
-          for i in $(seq 1 20); do
-            curl -fsS http://127.0.0.1:8000/health && exit 0
+          secret=$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')
+          dbpass=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+          docker network create ci-net
+          docker run -d --name db --network ci-net \
+            -e POSTGRES_USER=svc -e POSTGRES_PASSWORD="$dbpass" -e POSTGRES_DB=app \
+            --health-cmd "pg_isready -U svc -d app" --health-interval 3s \
+            --health-retries 20 postgres:16
+          for i in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' db)" = healthy ] && break
+            sleep 2
+          done
+          env_args="-e APP_ENVIRONMENT=production -e APP_JWT_SECRET=$secret \
+            -e APP_DATABASE_URL=postgresql+asyncpg://svc:$dbpass@db:5432/app"
+          docker run --rm --network ci-net $env_args "$IMAGE" alembic upgrade head
+          docker run -d --name api --network ci-net -p 8000:8000 $env_args "$IMAGE"
+      - name: Probe liveness and readiness
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8000/health/ready && exit 0
             sleep 1
           done
           docker logs api
           exit 1
+      - name: Check production defaults and graceful shutdown
+        run: |
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/docs)" = 404
+          docker stop --time 30 api
+          test "$(docker inspect -f '{{.State.ExitCode}}' api)" = 0

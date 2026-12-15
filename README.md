@@ -1,81 +1,233 @@
 # fastapi-production-template
 
-A compact FastAPI service skeleton: app factory, environment-based settings, a structured error envelope, an async PostgreSQL layer with migrations, a versioned Task REST API with a service layer, JWT authentication with role-based access control, production hardening (rate limiting, lockout, structured logging), a container image, CI, and tests. It is an engineering reference, not a full platform.
+A compact, production-minded reference implementation of a FastAPI backend: asynchronous PostgreSQL persistence, JWT authentication with rotating refresh tokens, role-based access control, brute-force protection, structured logging, a hardened container image and a CI pipeline.
 
-**Stack:** Python 3.12, FastAPI, PostgreSQL 16, SQLAlchemy 2.0 (async) with asyncpg, Alembic, Argon2id, PyJWT, uv, Pydantic Settings, Ruff, Pytest.
+It is an engineering reference, not a product. The domain is deliberately small (users and their tasks) so that the architecture, security decisions and tests stay readable.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Technology stack](#technology-stack)
+- [Architecture](#architecture)
+- [Quick start](#quick-start)
+- [API](#api)
+- [Authentication and authorization](#authentication-and-authorization)
+- [Configuration](#configuration)
+- [Database and migrations](#database-and-migrations)
+- [Observability](#observability)
+- [Docker and deployment](#docker-and-deployment)
+- [Testing](#testing)
+- [CI/CD](#cicd)
+- [Security](#security)
+- [Architectural decisions and trade-offs](#architectural-decisions-and-trade-offs)
+- [Known limitations](#known-limitations)
+- [Project layout](#project-layout)
+- [License](#license)
+
+## Highlights
+
+- **Layered design:** routes, services, repositories and models with explicit dependency injection; business rules and transaction handling live in the service layer.
+- **Async PostgreSQL 16:** SQLAlchemy 2.0 with asyncpg, pooled connections, Alembic migrations that never destroy existing data.
+- **Authentication:** Argon2id password hashes, short-lived HS256 access tokens bound to a login session, single-use refresh tokens stored only as hashes, replay detection and immediate session revocation.
+- **Authorization:** `user` and `admin` roles, per-user task ownership, no client-controlled privileges.
+- **Abuse protection:** per-IP rate limits and atomic per-account lockout, uniform error responses that do not reveal which accounts exist.
+- **Operability:** JSON logs with request correlation ids and secret redaction, separate liveness and readiness probes, graceful shutdown, fail-fast production configuration checks.
+- **Delivery:** multi-stage non-root Docker image, GitHub Actions workflow, dependency and secret scanning, 197 automated tests that run against a real PostgreSQL instance.
+
+## Technology stack
+
+| Area | Choice |
+| ---- | ------ |
+| Language and runtime | Python 3.12 |
+| Web framework | FastAPI, served by uvicorn |
+| Validation and settings | Pydantic v2, Pydantic Settings |
+| Database | PostgreSQL 16 |
+| ORM and driver | SQLAlchemy 2.0 (async), asyncpg |
+| Migrations | Alembic |
+| Password hashing | Argon2id (`argon2-cffi`) |
+| Tokens | JWT (`PyJWT`), opaque refresh tokens |
+| Dependency management | uv (`uv.lock` is committed) |
+| Quality | Ruff (lint and format), Pytest, pytest-asyncio |
+| Security tooling | pip-audit, Bandit, Gitleaks |
+| Packaging and CI | Docker (multi-stage), Docker Compose, GitHub Actions, Dependabot |
+
+## Architecture
+
+### Request flow
+
+```mermaid
+flowchart LR
+    client([Client]) -->|HTTPS| proxy[Reverse proxy<br/>TLS, optional global rate limit]
+    proxy -->|HTTP| mw
+
+    subgraph app [Application container]
+        mw[Middleware<br/>request id, access log,<br/>security headers, CORS] --> routes[Routes<br/>health, auth, users, tasks]
+        routes --> deps[Dependencies<br/>rate limit, CurrentUser, AdminUser]
+        deps --> services[Services<br/>AuthService, TaskService<br/>unit of work]
+        services --> repos[Repositories<br/>typed queries]
+        repos --> session[AsyncSession<br/>connection pool]
+    end
+
+    session --> db[(PostgreSQL 16)]
+```
+
+Each layer has one job:
+
+| Layer | Responsibility | Must not |
+| ----- | -------------- | -------- |
+| Routes | HTTP mapping, request and response schemas, OpenAPI documentation | contain business rules or SQL |
+| Dependencies | authentication, role checks, rate limiting, wiring | commit transactions |
+| Services | business rules, ownership checks, transactions, translation of database failures into API errors | know about HTTP details |
+| Repositories | typed SQL operations; flush only | commit, or make authorization decisions |
+| Models and schemas | persistence mapping and public contracts | leak internal fields (such as password hashes) |
+
+### Data model
+
+```mermaid
+erDiagram
+    USERS ||--o{ REFRESH_TOKENS : "owns sessions"
+    USERS ||--o{ TASKS : "owns"
+
+    USERS {
+        uuid id PK
+        varchar email UK "stored lower-case"
+        varchar password_hash "Argon2id"
+        varchar role "user | admin"
+        boolean is_active
+        int failed_login_count
+        timestamptz locked_until
+        timestamptz created_at
+        timestamptz updated_at
+    }
+    REFRESH_TOKENS {
+        uuid id PK
+        uuid user_id FK "ON DELETE CASCADE"
+        uuid family_id "one login session"
+        varchar token_hash UK "SHA-256 only"
+        timestamptz expires_at
+        timestamptz revoked_at
+        timestamptz created_at
+    }
+    TASKS {
+        uuid id PK
+        uuid owner_id FK "nullable: legacy rows, ON DELETE RESTRICT"
+        varchar title "1-200, not blank"
+        varchar status "pending | in_progress | done"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+```
+
+Indexes: `ix_tasks_status`, `ix_tasks_created_at`, `ix_tasks_owner_id`, `ix_refresh_tokens_user_id`, `ix_refresh_tokens_family_id`, plus unique constraints on `users.email` and `refresh_tokens.token_hash`. Enumerations are `VARCHAR` plus `CHECK` constraints, which are simpler to migrate than native PostgreSQL enums.
 
 ## Quick start
 
+Prerequisites: Python 3.12, [uv](https://docs.astral.sh/uv/) and Docker (for PostgreSQL).
+
 ```bash
-uv sync                                  # install dependencies from uv.lock
+uv sync                                  # install locked dependencies
 cp .env.example .env                     # local configuration (placeholder credentials)
-docker compose up -d db                  # PostgreSQL 16 on localhost:5433
+docker compose up -d db                  # PostgreSQL 16 on 127.0.0.1:5433
 uv run alembic upgrade head              # apply migrations
 uv run uvicorn app.main:app --reload     # http://127.0.0.1:8000/docs
 ```
 
-```bash
-curl http://127.0.0.1:8000/health        # liveness: process is up
-curl http://127.0.0.1:8000/health/ready  # readiness: database is reachable
-```
-
-The application starts without a database; only `/health/ready` (and future
-database-backed routes) depend on it.
-
-## Development
+Check that it works:
 
 ```bash
-uv run ruff check .       # lint
-uv run ruff format .      # format
-uv run pytest                      # all tests
-uv run pytest -m "not integration" # unit tests only (no database needed)
+curl http://127.0.0.1:8000/health          # liveness
+curl http://127.0.0.1:8000/health/ready    # readiness (queries PostgreSQL)
 ```
 
-## Layout
+The application also starts without a database; only `/health/ready` and the endpoints that need data depend on it. Development commands:
 
-```
-app/
-  main.py            # create_app() factory
-  api/
-    router.py        # aggregates route modules
-    deps.py          # dependency wiring and auth guards (CurrentUser, AdminUser)
-    routes/health.py # GET /health, GET /health/ready
-    routes/auth.py   # register, login, refresh, logout
-    routes/users.py  # /users/me, admin user list
-    routes/tasks.py  # /api/v1/tasks
-  core/
-    config.py        # Settings (APP_* env vars / .env)
-    errors.py        # AppError hierarchy + exception handlers
-    security.py      # Argon2id hashing, JWT and refresh-token helpers
-    logging.py       # JSON logging, request-id context, secret redaction
-    middleware.py    # request id, access log, security headers
-    rate_limit.py    # sliding-window limiter (per client IP)
-    http.py          # client address resolution (trusted proxies)
-  schemas/           # Pydantic request/response models
-  services/          # auth, tasks, shared unit of work (transaction.py)
-  cli.py             # operator commands (create admin, assign legacy tasks)
-  db/
-    base.py          # DeclarativeBase + constraint naming convention
-    session.py       # engine, session factory, get_session dependency
-  models/            # User, RefreshToken, Task
-  repositories/
-alembic/             # migration environment and versions
-Dockerfile           # multi-stage, non-root production image
-docker-compose.yml   # local PostgreSQL 16 (+ optional app profile)
-.github/             # CI workflow and Dependabot
-tests/
-  unit/              # no external services
-  integration/       # real PostgreSQL (repository, migrations, readiness)
+```bash
+uv run ruff check .          # lint
+uv run ruff format .         # format
+uv run pytest                # all tests (needs the database from above)
+uv run pytest -m "not integration"   # unit tests only
 ```
 
-## Authentication workflow
+## API
 
-All task and user endpoints require `Authorization: Bearer <access token>`. Interactive documentation: `/docs` (use **Authorize** and paste the access token).
+Interactive documentation is served at `/docs` (Swagger UI), `/redoc` and `/openapi.json` outside production. All endpoints below are versioned under `/api/v1`, except the health probes.
+
+| Method | Path | Auth | Success | Description |
+| ------ | ---- | ---- | ------- | ----------- |
+| GET | `/health` | none | 200 | Liveness: the process is up (never touches the database) |
+| GET | `/health/ready` | none | 200 | Readiness: `SELECT 1` with a bounded timeout, 503 if the database is unavailable |
+| POST | `/api/v1/auth/register` | none | 201 | Create an account (role is always `user`) |
+| POST | `/api/v1/auth/login` | none | 200 | Exchange credentials for an access and a refresh token |
+| POST | `/api/v1/auth/refresh` | none | 200 | Spend a refresh token, receive a new pair |
+| POST | `/api/v1/auth/logout` | none | 204 | Revoke the session behind a refresh token |
+| GET | `/api/v1/users/me` | user | 200 | Current user |
+| GET | `/api/v1/users` | admin | 200 | List users (paginated) |
+| POST | `/api/v1/tasks` | user | 201 | Create a task owned by the caller (`Location` header) |
+| GET | `/api/v1/tasks` | user | 200 | List tasks with filter, sort and pagination |
+| GET | `/api/v1/tasks/{id}` | user | 200 | Retrieve a task |
+| PATCH | `/api/v1/tasks/{id}` | user | 200 | Partially update `title` and/or `status` |
+| DELETE | `/api/v1/tasks/{id}` | user | 204 | Delete a task |
+
+**Task listing parameters:** `status` (`pending`, `in_progress`, `done`), `sort` (`created_at`, `updated_at`, `title`, `status`), `order` (`asc`, `desc`; default `desc`), `limit` (1-100, default 20), `offset` (0 or more). Ties on the sort field are broken by task id, so pages never overlap or skip items.
+
+**Errors** share one envelope and are documented per endpoint in OpenAPI:
+
+```json
+{"error": {"code": "not_found", "message": "Task not found.", "details": null}}
+```
+
+| Status | Code | Meaning |
+| ------ | ---- | ------- |
+| 401 | `unauthorized` | Missing, invalid or expired token; bad credentials |
+| 403 | `forbidden` | Authenticated but the role is insufficient |
+| 404 | `not_found` | Unknown task, or a task owned by another user |
+| 409 | `conflict` | Duplicate email or violated data constraint |
+| 422 | `validation_error` | Invalid input (submitted values are not echoed back) |
+| 429 | `rate_limited` | Too many requests; see the `Retry-After` header |
+| 503 | `service_unavailable` | Database unavailable |
+| 500 | `internal_error` | Unexpected error; details are only in the logs |
+
+Every response carries an `X-Request-ID` header that also appears on the matching log lines.
+
+## Authentication and authorization
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as API
+    participant D as PostgreSQL
+
+    C->>A: POST /auth/login (email, password)
+    A->>D: load user, record failure or reset counter
+    A->>D: store SHA-256 of new refresh token (new session id)
+    A-->>C: access token (15 min, carries session id) + refresh token (7 days)
+
+    C->>A: GET /tasks (Bearer access token)
+    A->>D: user active? session still has an active refresh token?
+    A-->>C: 200 (only the caller's tasks)
+
+    C->>A: POST /auth/refresh (refresh token)
+    A->>D: UPDATE ... SET revoked_at WHERE not revoked AND not expired
+    Note over A,D: One atomic statement: concurrent<br/>requests cannot both succeed
+    A-->>C: new access + refresh token (same session)
+
+    C->>A: POST /auth/refresh (the already spent token)
+    A->>D: no row updated, token was already revoked: replay
+    A->>D: revoke the whole session
+    A-->>C: 401 (all tokens of that session stop working)
+
+    C->>A: POST /auth/logout (refresh token)
+    A->>D: revoke the session
+    A-->>C: 204 (its access tokens are rejected immediately)
+```
+
+Working examples:
 
 ```bash
 BASE=http://127.0.0.1:8000/api/v1
 
-# 1. Register (role is always "user"; password: 12-128 characters)
+# 1. Register (password: 12-128 characters; the role is always "user")
 curl -X POST $BASE/auth/register -H 'Content-Type: application/json' \
   -d '{"email": "alice@example.com", "password": "correct horse battery"}'
 
@@ -85,243 +237,230 @@ curl -X POST $BASE/auth/login -H 'Content-Type: application/json' \
 
 # 3. Call the API
 curl $BASE/users/me -H "Authorization: Bearer $ACCESS_TOKEN"
+curl -X POST $BASE/tasks -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"title": "Write the release notes"}'
+curl "$BASE/tasks?status=pending&sort=title&order=asc&limit=10" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
 
-# 4. Rotate: each refresh token works once and yields a new pair
+# 4. Rotate: each refresh token works exactly once
 curl -X POST $BASE/auth/refresh -H 'Content-Type: application/json' \
   -d "{\"refresh_token\": \"$REFRESH_TOKEN\"}"
 
-# 5. Log out: revokes the session (always 204)
+# 5. Log out (always 204)
 curl -X POST $BASE/auth/logout -H 'Content-Type: application/json' \
   -d "{\"refresh_token\": \"$REFRESH_TOKEN\"}"
 ```
 
-Administrators are never created through the API. Create one as an operator (the password is prompted, never passed on the command line):
+In Swagger UI use **Authorize** and paste the access token.
+
+| Role | Tasks | Users |
+| ---- | ----- | ----- |
+| `user` | Own tasks only; another user's task returns 404 | `GET /users/me` |
+| `admin` | All tasks, including unowned legacy tasks | `GET /users`, `GET /users/me` |
+
+Administrators are never created through the API. An operator creates one (the password is prompted, never passed as an argument):
 
 ```bash
 uv run python -m app.cli create-admin --email admin@example.com
 ```
 
-| Role    | Tasks                                      | Users                 |
-| ------- | ------------------------------------------ | --------------------- |
-| `user`  | Own tasks only; others' tasks return 404   | `GET /users/me`       |
-| `admin` | All tasks (including unowned legacy tasks) | `GET /users`, `/me`   |
+## Configuration
 
-## Security decisions
+Settings come from `APP_*` environment variables or a `.env` file; see [`.env.example`](.env.example) for every variable with placeholder values.
 
-- **Passwords:** Argon2id via `argon2-cffi`, with a per-hash salt and tunable cost; hashes are upgraded transparently at login when parameters change. Hashing runs in a worker thread. Length-based policy (12-128 characters); the upper bound limits hashing cost.
-- **Access tokens:** HS256 JWTs with `sub`, `sid` (login session), `typ`, `iat` and mandatory `exp`. The algorithm is fixed server-side (`alg: none` and other algorithms are rejected), and the token type is checked so refresh tokens cannot be used as access tokens. The user and role are reloaded from the database on every request, so deactivation and role changes apply immediately. The token's session (`sid`, the refresh-token family) must also still be active, so logout, refresh-token replay detection and session expiry revoke access tokens **immediately**, without a denylist table: the existing refresh-token table is the source of truth, and the check is one indexed query.
-- **Refresh tokens:** opaque 384-bit random values, stored only as SHA-256 hashes, single use. Rotation is a single conditional `UPDATE ... WHERE revoked_at IS NULL`, so concurrent requests with the same token cannot both succeed. Presenting a spent token revokes every token from that login (reuse detection). Logout revokes the session and is idempotent.
-- **Safe errors:** login failures share one message and response for unknown email, wrong password and disabled account, and an unknown account costs a dummy Argon2 verification to narrow timing differences. Database failures return a generic 503; validation errors omit submitted values.
-- **Privilege escalation:** request schemas reject unknown fields (`role`, `owner_id`, `is_active` cannot be sent). Registration always creates `user`; the role parameter exists only on an internal service method used by the CLI. Task ownership comes from the token, never from the request.
-- **Ownership:** another user's task is reported as 404, not 403, so ids cannot be probed.
-- **Secrets and configuration:** `APP_JWT_SECRET` is a `SecretStr`. In production the application refuses to start with a missing, short or placeholder secret, placeholder database credentials, wildcard CORS, debug mode or weak Argon2 parameters.
-- **CORS:** disabled unless `APP_CORS_ALLOW_ORIGINS` lists origins; only the needed methods and headers are allowed and credentials are off (tokens travel in headers, not cookies).
-- **Network:** the Compose PostgreSQL port is published on `127.0.0.1` only.
-- **Transactions:** services own commits through one unit of work (`services/transaction.py`). The session dependency no longer commits, which removes the earlier redundant commit and guarantees a success response only follows a successful commit.
+| Variable | Default | Purpose |
+| -------- | ------- | ------- |
+| `APP_ENVIRONMENT` | `development` | `development`, `staging`, `production` or `test`; production enables strict validation |
+| `APP_DATABASE_URL` | placeholder | `postgresql+asyncpg://user:password@host:port/db` |
+| `APP_DB_POOL_SIZE`, `APP_DB_MAX_OVERFLOW` | `5`, `10` | Connection pool per process |
+| `APP_DB_POOL_TIMEOUT`, `APP_DB_CONNECT_TIMEOUT` | `10`, `5` | Seconds |
+| `APP_JWT_SECRET` | development placeholder | Signing secret, at least 32 characters; random in production |
+| `APP_ACCESS_TOKEN_TTL_MINUTES`, `APP_REFRESH_TOKEN_TTL_DAYS` | `15`, `7` | Token lifetimes |
+| `APP_ARGON2_*` | library defaults | Argon2id cost parameters |
+| `APP_RATE_LIMIT_*`, `APP_LOGIN_MAX_FAILURES`, `APP_LOGIN_LOCKOUT_MINUTES` | see `.env.example` | Brute-force protection |
+| `APP_TRUSTED_PROXY_COUNT` | `0` | Trusted reverse proxies for `X-Forwarded-For` |
+| `APP_CORS_ALLOW_ORIGINS` | empty (CORS off) | JSON array of allowed origins |
+| `APP_LOG_FORMAT`, `APP_LOG_LEVEL` | `json`, `INFO` | Logging |
+| `APP_READINESS_TIMEOUT_SECONDS` | `3` | Readiness probe time limit |
+| `APP_ENABLE_DOCS` | unset | Swagger/OpenAPI; off in production unless `true` |
 
-### Known limitations
+All credentials in this repository are placeholders. `.env` is git-ignored; never commit it.
 
-- Per-IP rate limits are held in process memory: with several workers or replicas the effective limit is multiplied, and counters reset on restart. Use a proxy-level or Redis-backed limiter for strict global limits. Account lockout is stored in PostgreSQL and is shared.
-- Account lockout can be used to deny service to a known email (a few failures lock the account for 15 minutes). This is the standard trade-off; the lock is short, expires by itself and does not reveal that an account exists.
-- Access-token revocation costs one extra indexed query per authenticated request.
-- Registration reveals whether an email is taken (409). Avoiding that requires email verification, which is out of scope.
-- No email verification, password reset or MFA.
-- HS256 uses one shared secret and no key rotation (`kid`). Rotate by changing the secret, which invalidates all access tokens.
-- Reuse detection treats a legitimate double-submit of one refresh token as a replay and ends that session.
-
-## Brute-force protection
-
-| Layer | Scope | Default | Storage |
-| ----- | ----- | ------- | ------- |
-| Rate limit | per client IP, on `/auth/login`, `/auth/register`, `/auth/refresh` | 10 / 5 / 30 per minute | process memory |
-| Account lockout | per account | 5 consecutive failures lock the account for 15 minutes | PostgreSQL (`users.failed_login_count`, `locked_until`) |
-
-Over-limit requests receive `429` with a `Retry-After` header. A locked account answers exactly like a wrong password (`401`, same body), so lockout does not reveal that an account exists. The failure counter is a single atomic `UPDATE`, so parallel guesses cannot slip past it, and a successful login clears it.
-
-The client address is the socket peer. `X-Forwarded-For` is ignored unless `APP_TRUSTED_PROXY_COUNT` is set to the number of reverse proxies in front of the app; the address added by the nearest trusted proxy is then used, because entries further left are client-controlled.
-
-## Observability
-
-- **Structured logs:** one JSON object per line on stdout (`APP_LOG_FORMAT=json`, the default; use `console` for local reading). Application, uvicorn and access logs share the format.
-- **Correlation:** every request gets an id (`X-Request-ID`). A well-formed id sent by a caller (8-64 characters of `A-Z a-z 0-9 . _ -`) is kept, anything else is replaced, which prevents log injection. The id is returned in the response header, also on 500 responses, and attached to every log line of that request.
-- **Access log:** method, path, status, duration and client address. Query strings and headers are never logged.
-- **Redaction:** secrets are not logged by design, and a formatter-level filter additionally scrubs JWTs, `Bearer` values, Argon2 hashes, credentials in URLs and `password`/`token`/`secret` pairs from messages, extra fields and tracebacks. SQLAlchemy runs with `hide_parameters`, so bound values (emails, hashes) do not appear in database errors. Tests assert that passwords and tokens are absent from the log output of complete auth flows.
-- **Errors:** clients receive generic messages; details stay in the logs.
-- **Probes:** `GET /health` is liveness (never touches the database). `GET /health/ready` runs `SELECT 1` through the connection pool with a bounded timeout (`APP_READINESS_TIMEOUT_SECONDS`, default 3) and returns `503` when the database is unreachable or slow. Both responses are `no-store`.
-- **Security headers:** `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` on `/auth/*`. HSTS and TLS belong to the reverse proxy.
-- **API docs:** `/docs`, `/redoc` and `/openapi.json` are disabled in production unless `APP_ENABLE_DOCS=true`.
-
-## Production deployment
-
-```
-client --TLS--> reverse proxy / load balancer --HTTP--> app container(s) --> PostgreSQL 16
-                 (TLS, HSTS, optional global rate limit)   uvicorn, non-root
-```
-
-**Image.** The multi-stage `Dockerfile` installs only locked production dependencies (`uv sync --locked --no-dev`) and runs as UID 10001 without a shell login. Its `HEALTHCHECK` calls `/health`, and uvicorn is PID 1 (exec form) so `SIGTERM` triggers a graceful shutdown: new connections stop, in-flight requests get up to 20 seconds, then the lifespan hook closes the connection pool. Keep the orchestrator's stop timeout above 20 seconds (Compose uses 30).
-
-**Try it with Compose** (the database service alone is unchanged; the application is an opt-in profile):
+## Database and migrations
 
 ```bash
-export APP_JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
-docker compose --profile app up --build -d    # db -> migrate (one-shot) -> api
-curl http://127.0.0.1:8000/health/ready
+uv run alembic upgrade head                           # apply all migrations
+uv run alembic downgrade -1                           # revert the last migration
+uv run alembic revision --autogenerate -m "describe"  # generate from model changes (review it)
+uv run alembic current                                # show the applied revision
+uv run alembic check                                  # fail if models and migrations differ
+uv run alembic upgrade head --sql                     # print SQL without executing
 ```
 
-The `api` and `migrate` containers run with a read-only root filesystem, all capabilities dropped and `no-new-privileges`. The API port is published on `127.0.0.1` only.
+| Revision | Content |
+| -------- | ------- |
+| `0001` | `tasks` table with status and timestamps |
+| `0002` | `users` and `refresh_tokens` |
+| `0003` | `tasks.owner_id` (nullable, non-destructive) |
+| `0004` | `users.failed_login_count` and `locked_until` |
 
-**Production checklist**
-
-- Set `APP_ENVIRONMENT=production`. Startup then fails fast unless the JWT secret is random and at least 32 characters, database credentials are not placeholders, CORS has no `*`, debug is off, rate limiting is on and Argon2 meets the OWASP minimum.
-- Inject secrets through the platform's secret store or environment, never through the image or the repository. Generate the JWT secret with `python -c "import secrets; print(secrets.token_urlsafe(48))"`.
-- Run migrations as a separate step before rolling out (`alembic upgrade head`, as the `migrate` service does), not at application start.
-- Terminate TLS at the proxy and set `APP_TRUSTED_PROXY_COUNT` to the number of proxies.
-- **Connection pool:** each process opens up to `APP_DB_POOL_SIZE + APP_DB_MAX_OVERFLOW` (default 15) connections. Total connections = processes x 15 and must stay below PostgreSQL's `max_connections` (100 by default). Scale with replicas of the single-worker container, or lower the pool size.
-- Use the managed or self-hosted PostgreSQL with TLS and backups; the Compose database is for local development.
-
-## CI
-
-`.github/workflows/ci.yml` runs on every push and pull request with read-only permissions:
-
-| Job | What it does |
-| --- | --- |
-| `quality` | `uv lock --check`, `uv sync --locked`, `ruff check`, `ruff format --check` |
-| `test` | PostgreSQL 16 service; `alembic upgrade head`, `alembic check`, downgrade/upgrade round trip, then the full `pytest` suite (integration tests create and drop their own database) |
-| `security` | `pip-audit` on the exported lockfile, Bandit static analysis |
-| `secrets` | Gitleaks over the full history |
-| `docker` | Builds the image (not pushed), asserts a non-root user, smoke-tests `/health` |
-
-Installs use `--locked`, so a stale `uv.lock` fails the build. Dependabot proposes weekly updates for Python packages, GitHub Actions and the base image. Nothing is deployed or published.
-
-## Existing data (migration 0003)
-
-`tasks.owner_id` is added as a nullable column and no existing row is modified, so the upgrade is non-destructive on a populated database. Tasks that predate ownership stay unowned: they are invisible to regular users and visible to administrators. An operator can then assign them to a user:
+**Existing data.** Migration `0003` adds `owner_id` as a nullable column and modifies no rows, so it is safe on a populated database. Tasks that predate ownership stay unowned: regular users cannot see them, administrators can. An operator assigns them explicitly:
 
 ```bash
 uv run python -m app.cli assign-legacy-tasks --email alice@example.com
 ```
 
-Downgrading drops only the ownership link; the tasks themselves are preserved. New tasks always receive an owner from the service layer.
+Downgrades drop only the columns or tables a revision added; tests verify that populated databases keep their rows across upgrade and downgrade.
 
-## API
+**Transactions.** `get_session` yields one session per request and closes it. Services commit explicitly through one shared unit of work (`app/services/transaction.py`), which rolls back on any failure and maps database errors to API errors. A success response therefore always follows a successful commit.
 
-Interactive documentation: `/docs` (Swagger UI), `/redoc`, `/openapi.json`.
+## Observability
 
-| Method | Path                  | Success | Description                                  |
-| ------ | --------------------- | ------- | -------------------------------------------- |
-| POST   | `/api/v1/tasks`       | 201     | Create a task owned by the caller (`Location` header is set) |
-| GET    | `/api/v1/tasks`       | 200     | List with filter, sort and pagination        |
-| GET    | `/api/v1/tasks/{id}`  | 200     | Retrieve one task                            |
-| PATCH  | `/api/v1/tasks/{id}`  | 200     | Partial update of `title` and/or `status`    |
-| DELETE | `/api/v1/tasks/{id}`  | 204     | Delete a task                                |
+- **Logs:** one JSON object per line on stdout (`APP_LOG_FORMAT=console` for local reading). The access log records method, path, status, duration and client address; query strings and headers are never logged.
+- **Correlation:** each request gets an id (a well-formed `X-Request-ID` from the caller is kept, anything else replaced). It is returned in the response, including on 500 responses, and attached to every log line.
+- **Redaction:** secrets are not logged by design, and a formatter additionally scrubs JWTs, bearer values, Argon2 hashes, credentials in URLs and `password`/`token`/`secret` pairs. SQLAlchemy runs with `hide_parameters`, so bound values do not appear in database errors. Tests assert that passwords and tokens are absent from the logs of complete authentication flows.
+- **Probes:** `/health` for liveness and `/health/ready` for readiness, both `no-store`.
 
-List query parameters: `status` (`pending`, `in_progress`, `done`), `sort` (`created_at`, `updated_at`, `title`, `status`), `order` (`asc`, `desc`; default `desc`), `limit` (1-100, default 20), `offset` (>= 0). Ties on the sort field are broken by task id, so pagination is stable.
+## Docker and deployment
 
-Errors: `401` missing or invalid token, `403` insufficient role, `404` unknown task (or another user's), `409` data constraint violation, `422` invalid input, `503` database unavailable. All use the envelope described under [Error format](#error-format).
-
-```bash
-BASE=http://127.0.0.1:8000/api/v1/tasks
-
-# Create
-curl -i -X POST $BASE -H 'Content-Type: application/json' \
-  -d '{"title": "Write the release notes"}'
-
-# List: in-progress tasks, sorted by title, first page of 10
-curl "$BASE?status=in_progress&sort=title&order=asc&limit=10&offset=0"
-
-# Retrieve, update, delete (replace <id> with a UUID returned by the API)
-curl $BASE/<id>
-curl -X PATCH $BASE/<id> -H 'Content-Type: application/json' -d '{"status": "done"}'
-curl -i -X DELETE $BASE/<id>
-
-# Invalid input returns 422 with the standard error envelope
-curl -X POST $BASE -H 'Content-Type: application/json' -d '{"title": "   "}'
+```
+client --TLS--> reverse proxy / load balancer --HTTP--> app container(s) --> PostgreSQL 16
 ```
 
-## Service layer and transactions
+The multi-stage `Dockerfile` installs only locked production dependencies (`uv sync --locked --no-dev`) and runs as UID 10001. Its `HEALTHCHECK` calls `/health`. uvicorn is PID 1, so `SIGTERM` triggers a graceful shutdown: new connections stop, in-flight requests get up to 20 seconds, then the connection pool is closed. Keep the orchestrator's stop timeout above 20 seconds (Compose uses 30).
 
-Routes only translate HTTP to service calls. `TaskService` holds the rules (missing or foreign resources become `NotFoundError`) and owns the unit of work: it commits explicitly before the route returns, so a failed commit becomes an error response rather than a success. Failures are mapped as follows, with a rollback each time:
-
-| Failure                                         | Result                    |
-| ----------------------------------------------- | ------------------------- |
-| `IntegrityError` (constraint violation)         | `409 conflict`            |
-| Connection refused, timeout, pool exhaustion    | `503 service_unavailable` |
-| Any other SQLAlchemy error                      | `500 database_error`      |
-
-Clients only see generic messages; details are logged server-side.
-
-## Configuration
-
-Settings are read from `APP_*` environment variables or a `.env` file. See [`.env.example`](.env.example).
-
-| Variable          | Default                      | Description                                  |
-| ----------------- | ---------------------------- | -------------------------------------------- |
-| `APP_NAME`        | `fastapi-production-template`| Service name                                 |
-| `APP_ENVIRONMENT` | `development`                | `development`, `staging`, `production`, `test` |
-| `APP_DEBUG`       | `false`                      | FastAPI debug mode                           |
-| `APP_LOG_LEVEL`   | `INFO`                       | Python logging level                         |
-| `APP_DATABASE_URL`| placeholder local URL        | `postgresql+asyncpg://user:password@host:port/db` |
-| `APP_DB_POOL_SIZE` / `APP_DB_MAX_OVERFLOW` | `5` / `10` | Connection pool sizing          |
-| `APP_DB_POOL_TIMEOUT` | `10`                     | Seconds to wait for a pooled connection      |
-| `APP_DB_CONNECT_TIMEOUT` | `5`                   | Seconds to wait when opening a connection    |
-| `APP_DB_ECHO`     | `false`                      | Log SQL statements                           |
-| `APP_JWT_SECRET`  | development placeholder      | Signing secret; must be random and >= 32 characters in production |
-| `APP_RATE_LIMIT_*`, `APP_LOGIN_MAX_FAILURES`, `APP_LOGIN_LOCKOUT_MINUTES` | see `.env.example` | Brute-force protection |
-| `APP_TRUSTED_PROXY_COUNT` | `0`                  | Trusted reverse proxies for `X-Forwarded-For` |
-| `APP_LOG_FORMAT`  | `json`                       | `json` or `console`                          |
-| `APP_ENABLE_DOCS` | unset                        | Swagger/OpenAPI; off in production unless `true` |
-
-The credentials in `.env.example` and `docker-compose.yml` are placeholders for
-local development only. Never commit a real `.env`.
-
-## Database architecture
-
-- **Engine and pool.** One `AsyncEngine` per application, created in `create_app()` and stored on `app.state`. It is lazy (no connection at startup), uses `pool_pre_ping` to discard stale connections, and is disposed in the lifespan shutdown hook.
-- **Sessions and transactions.** `get_session` is a FastAPI dependency that yields one `AsyncSession` per request and closes it afterwards (rolling back anything uncommitted). Services commit explicitly, so repositories never call `commit()`.
-- **Repository.** `TaskRepository` wraps typed operations (`create`, `get`, `list`, `update_status`, `delete`) and only flushes. It takes a session in its constructor, which keeps it trivial to test and to wire into future routes.
-- **Task model.** `id` (UUID, generated by the application and by `gen_random_uuid()` as a server default), `title` (max 200, non-blank check), `status` (`pending`, `in_progress`, `done`; stored as VARCHAR with a CHECK constraint), `created_at` and `updated_at` (timestamptz, server-side `now()`). Indexes: `ix_tasks_status`, `ix_tasks_created_at`.
-- **Failure handling.** Database errors on `/health/ready` return HTTP 503 in the standard error envelope. The cause is logged by exception type only; hosts, ports and credentials are never returned to clients.
-- **Readiness vs. liveness.** `/health` never touches the database, so an orchestrator can distinguish "process alive" from "able to serve traffic".
-
-## Migrations
+Run the whole stack locally with Compose (the database service on its own is unchanged; the application is an opt-in profile):
 
 ```bash
-uv run alembic upgrade head                              # apply all migrations
-uv run alembic downgrade -1                              # revert the last migration
-uv run alembic revision --autogenerate -m "describe"     # generate from model changes (review the output)
-uv run alembic current                                   # show the applied revision
-uv run alembic upgrade head --sql                        # print SQL without executing
+export APP_JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+docker compose --profile app up --build -d    # db -> migrate (one-shot) -> api
+curl http://127.0.0.1:8000/health/ready
+docker compose --profile app down
 ```
 
-`alembic/env.py` reads the URL from `APP_DATABASE_URL` through the same settings the application uses.
+The `api` and `migrate` containers use a read-only root filesystem, drop all capabilities and set `no-new-privileges`. The API and database ports are published on `127.0.0.1` only. The Compose database is for local development.
+
+### Production requirements
+
+- Set `APP_ENVIRONMENT=production`. Startup then fails unless the JWT secret is random and at least 32 characters, database credentials are not placeholders, CORS has no `*`, debug is off, rate limiting is on and the Argon2 parameters meet the OWASP minimum.
+- Inject secrets from the platform's secret store or environment, never from the image or the repository.
+- Run migrations as a separate step before rolling out (`alembic upgrade head`), not at application start.
+- Terminate TLS (and set HSTS) at a reverse proxy, and set `APP_TRUSTED_PROXY_COUNT` to the number of proxies in front of the app.
+- Size the connection pool: each process opens up to `APP_DB_POOL_SIZE + APP_DB_MAX_OVERFLOW` connections (15 by default). Total connections are processes times that number and must stay below PostgreSQL's `max_connections`.
+- Use a managed or hardened PostgreSQL with TLS, backups and monitoring.
+- For strict global rate limits, add a proxy-level or shared-store limiter (see [Known limitations](#known-limitations)).
 
 ## Testing
 
 ```bash
+docker compose up -d db
 uv run pytest -ra
 ```
 
-Unit tests need no services. Integration tests need PostgreSQL (`docker compose up -d db`); if the server is unreachable they are skipped with an explicit reason.
+197 tests cover:
 
-Integration tests never use the development database. A separate `<db name>_test` database is created on the same server (override with `TEST_DATABASE_URL`), migrated with Alembic, and dropped after the session. Each test runs in a transaction that is rolled back. A dedicated test applies migrations up, down and up again against a throwaway database.
+- **Unit:** configuration validation, token and password handling, rate limiter, log redaction, request middleware, service rules with mocked repositories.
+- **Integration (real PostgreSQL):** repositories, all endpoints, authentication and authorization (cross-user access, privilege escalation, expired and forged tokens, refresh rotation, concurrent replay, logout, lockout), migrations (upgrade, downgrade and data preservation), readiness and database failure handling.
+
+Integration tests never use the development database. A dedicated `<name>_test` database is created on the same server (override with `TEST_DATABASE_URL`), migrated with Alembic and dropped afterwards; each test starts from empty tables. Without a reachable PostgreSQL the integration tests are **skipped locally** with an explicit reason. With `REQUIRE_DATABASE=1`, as in CI, a missing database fails the run instead.
+
+## CI/CD
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests, with read-only repository permissions:
+
+| Job | What it does |
+| --- | --- |
+| `quality` | `uv lock --check`, `uv sync --locked`, `ruff check`, `ruff format --check` |
+| `test` | PostgreSQL 16 service; migrations, `alembic check`, downgrade/upgrade round trip; full test suite with `REQUIRE_DATABASE=1`; fails if any test was skipped |
+| `security` | `pip-audit` on the exported lockfile; Bandit static analysis |
+| `secrets` | Gitleaks over the full history |
+| `docker` | Builds the image (not pushed), asserts a non-root user, then starts PostgreSQL, migrates, starts the API in production mode, probes `/health/ready`, checks that API docs are hidden and that shutdown is graceful |
+
+Installs use `--locked`, so a stale `uv.lock` fails the build. Dependabot proposes weekly updates for Python packages, GitHub Actions and the base image. The pipeline deploys nothing and publishes nothing. The workflow has been validated locally (every step's commands were executed) but its status on GitHub is only known once it has run there.
+
+## Security
+
+Summary of the controls; the vulnerability reporting policy is in [SECURITY.md](SECURITY.md).
+
+- **Passwords:** Argon2id with per-hash salts and tunable cost, upgraded transparently at login; length-based policy (12-128 characters); hashing runs in a worker thread.
+- **Access tokens:** HS256 with the algorithm fixed server-side (`none` and other algorithms are rejected), mandatory `exp`, `iat`, `sub`, `sid` and a token-type claim. The user and role are reloaded from the database on every request and the token's session must still be active, so logout, replay detection, expiry and deactivation take effect immediately.
+- **Refresh tokens:** 384-bit random values, stored only as SHA-256 hashes, single use. Rotation is one conditional `UPDATE`, so concurrent requests cannot both succeed; presenting a spent token revokes the whole session.
+- **Brute force:** per-IP sliding-window rate limits on login, register and refresh (default 10, 5 and 30 per minute) and an atomic per-account lockout (5 failures, 15 minutes). A locked account answers exactly like a wrong password.
+- **Enumeration:** login and refresh failures share one message; unknown emails cost a dummy Argon2 verification to narrow timing differences.
+- **Privilege escalation:** request schemas reject unknown fields, so `role`, `owner_id` and `is_active` cannot be sent. Registration always creates a `user`.
+- **Ownership:** another user's task is reported as 404, not 403.
+- **Configuration:** secrets are `SecretStr`; production refuses unsafe settings; API docs are off in production by default; CORS is off unless origins are listed.
+- **Container:** non-root user, read-only filesystem and dropped capabilities in Compose, ports bound to localhost.
+- **Supply chain:** locked and audited dependencies, Bandit, Gitleaks, Dependabot.
+
+## Architectural decisions and trade-offs
+
+| Decision | Why | Trade-off |
+| -------- | --- | --------- |
+| Services own commits through a unit of work | A failed commit becomes an error response instead of surfacing after a success status was chosen | Each service method needs the wrapper; repositories cannot be composed into one transaction across services without care |
+| Access tokens carry a session id that is checked against the refresh-token table | Immediate revocation without a separate denylist or Redis | One indexed query per authenticated request; access tokens are not purely stateless |
+| Opaque refresh tokens stored as SHA-256 hashes | A database leak does not yield usable tokens; the input has 384 bits of entropy so a fast hash is sufficient | No self-contained refresh tokens |
+| Atomic `UPDATE ... WHERE revoked_at IS NULL` for rotation | Removes the read-then-write race under concurrency | A legitimate double-submit is treated as a replay and ends that session |
+| In-process rate limiter plus database lockout | No extra infrastructure; lockout is shared across workers | Per-IP counters are per process and reset on restart |
+| Cross-user access returns 404 | Does not reveal which task ids exist | Slightly less informative errors |
+| Enumerations as `VARCHAR` + `CHECK` | Simple, reversible migrations | Adding a value needs a migration of the constraint |
+| Nullable `tasks.owner_id` for legacy rows | Non-destructive migration of existing data | Unowned rows need an explicit operator step to be assigned |
+| Offset pagination with an id tie-breaker | Simple and stable | Deep pages get slower on very large tables; keyset pagination would scale better |
+| Application never runs migrations itself | Safe rolling deployments, least privilege at runtime | Deployment needs a separate migration step (provided as a Compose service and CI check) |
+| No frontend, no queue, no cache | Keeps the repository focused on backend engineering | Features such as email verification or background jobs are out of scope |
+
+## Known limitations
+
+- **Rate limits are per process.** With several workers or replicas the effective per-IP limit multiplies, and counters reset on restart. Use a proxy-level or Redis-backed limiter for strict global limits.
+- **Lockout can be abused** to temporarily lock a known email address. The lock is short, expires by itself and does not reveal that the account exists; this is the usual trade-off.
+- **Registration reveals whether an email is taken** (409). Avoiding that requires email verification, which is out of scope.
+- **No email verification, password reset or MFA.**
+- **HS256 with a single shared secret** and no key rotation (`kid`). Rotating the secret invalidates all access tokens.
+- **Refresh tokens are returned in the response body**, which suits API clients; browser applications would need a cookie-based design.
+- **Authenticated requests cost one extra query** for the session check.
+- **TLS, HSTS and trusted-host filtering are left to the reverse proxy.**
+- **CI is unproven on GitHub until it runs there.** Third-party actions are referenced by major version tag rather than commit SHA; Dependabot keeps them current.
+- **Pagination is offset-based** (see the trade-offs above).
+
+## Project layout
+
+```
+app/
+  main.py              # create_app() factory, middleware and lifespan
+  cli.py               # operator commands: create-admin, assign-legacy-tasks
+  api/
+    router.py          # mounts routers under /api/v1
+    deps.py            # dependency wiring and auth guards (CurrentUser, AdminUser)
+    routes/            # health, auth, users, tasks
+  core/
+    config.py          # Settings and production validation
+    errors.py          # AppError hierarchy and exception handlers
+    security.py        # Argon2id, JWT and refresh-token helpers
+    logging.py         # JSON logging, request-id context, secret redaction
+    middleware.py      # request id, access log, security headers
+    rate_limit.py      # sliding-window limiter
+    http.py            # client address resolution behind trusted proxies
+  db/                  # declarative base, engine and session, column types
+  models/              # User, RefreshToken, Task
+  repositories/        # typed persistence operations
+  schemas/             # Pydantic request and response models
+  services/            # auth, tasks and the shared unit of work
+alembic/               # migration environment and revisions
+tests/
+  unit/                # no external services
+  integration/         # real PostgreSQL
+Dockerfile             # multi-stage, non-root image
+docker-compose.yml     # local PostgreSQL (+ optional app profile)
+.github/               # CI workflow and Dependabot configuration
+```
 
 ## License
 
-No license file is included yet, which means the code is **all rights reserved** by default. Choose one deliberately before publishing. Common options for a portfolio or reference repository:
+No license has been selected yet, so by default all rights are reserved. Choose one deliberately before publishing. Common options for a reference repository:
 
-- **MIT**: shortest and most widely recognised; permits any use with attribution; no patent grant.
-- **Apache-2.0**: permissive like MIT, plus an explicit patent grant and contributor terms; a good default for backend code that others might adopt.
-- **BSD-3-Clause**: permissive like MIT, with a clause forbidding use of your name to endorse derivatives.
-- **AGPL-3.0 / GPL-3.0**: copyleft; only appropriate if you want derivatives, including network services, to stay open.
+- **MIT:** short and widely recognised; permissive; no explicit patent grant.
+- **Apache-2.0:** permissive with an explicit patent grant and contributor terms; a sensible default for backend code others might adopt.
+- **BSD-3-Clause:** permissive, with a clause against using your name to endorse derivatives.
+- **AGPL-3.0 or GPL-3.0:** copyleft; appropriate only if derivatives, including network services, must stay open.
 
-For a template meant to be copied, MIT or Apache-2.0 is the usual choice. Add the chosen text as `LICENSE` and declare it in `pyproject.toml`.
-
-## Error format
-
-All errors share one envelope, including validation errors, unknown routes, and unhandled exceptions (which never leak internals):
-
-```json
-{"error": {"code": "not_found", "message": "Item not found.", "details": null}}
-```
-
-Raise a subclass of `AppError` (`NotFoundError`, `ConflictError`, ...) from any route to produce one.
+Third-party dependencies keep their own licenses, which are distributed with the installed packages.
